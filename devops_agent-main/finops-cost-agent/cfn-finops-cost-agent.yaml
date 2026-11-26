@@ -1,0 +1,1040 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  FinOps Cost Agent - AWS DevOps Agent scoped to COST monitoring only. Deploy in the
+  AWS Organizations management (payer) account, in a region that is both your Cost
+  Anomaly Detection home region and a DevOps Agent region (us-east-1 by default).
+  The assumable monitor role is READ-ONLY on billing/cost APIs - no resource, log, or
+  write access. Provisions an Agent Space, a cost-read-only monitor association, an
+  EventChannel webhook, an executor Lambda, EventBridge rules (Cost Anomaly Detection +
+  daily/weekly/monthly reviews), and a single SNS email subscription for findings. Cost
+  Anomaly Detection is assumed already enabled (detected, never created). No AWS Support
+  case creation. See DEPLOY-finops-cost-agent.md for full detail.
+
+Parameters:
+  AgentSpaceName:
+    Type: String
+    Default: FinOpsCostAgentSpace
+    Description: Name for the DevOps Agent Space
+  AgentSpaceDescription:
+    Type: String
+    Default: Cost-only FinOps agent - read-only billing analysis across all linked accounts
+    Description: Description for the Agent Space
+  NotificationEmail:
+    Type: String
+    Description: Single admin email address to receive cost findings (SNS subscription)
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    ConstraintDescription: Must be a valid email address
+  AnomalyMinImpactUsd:
+    Type: Number
+    Default: 100
+    Description: >
+      Dollar floor for Cost Anomaly Detection alerts. Investigate + email a CAD anomaly
+      when its impact is >= this many USD. Primary, bill-impact signal. 0 = every anomaly
+      passes the dollar path.
+  AnomalyMinImpactPct:
+    Type: Number
+    Default: 40
+    Description: >
+      Percentage trigger for CAD anomalies, in addition to the dollar floor: also
+      investigate when impact percentage >= this value (fires on EITHER condition), so a
+      large proportional spike is not missed. 0 = disable the percentage trigger (dollars only).
+  DailyMaterialityUsd:
+    Type: Number
+    Default: 100
+    Description: >
+      Daily SCHEDULED-review materiality, dollar bar (separate from the CAD anomaly path
+      above). The daily check runs every day; it emails only when a linked account's net
+      daily change is >= this amount OR >= DailyMaterialityPct, or there is an anomaly /
+      budget breach / commitment expiring within 14 days. Otherwise the day is QUIET (no email).
+  DailyMaterialityPct:
+    Type: Number
+    Default: 10
+    Description: Daily scheduled-review materiality, percentage bar (used with DailyMaterialityUsd).
+  DailyReviewSchedule:
+    Type: String
+    Default: 'cron(0 1 * * ? *)'
+    Description: Daily check (default 01:00 UTC). Runs every day; emails only on a NOTABLE result.
+  WeeklyReviewSchedule:
+    Type: String
+    Default: 'cron(0 2 ? * MON *)'
+    Description: Weekly deep review (default Mondays 02:00 UTC)
+  MonthlyReviewSchedule:
+    Type: String
+    Default: 'cron(0 3 5 * ? *)'
+    Description: >
+      Monthly review of the PREVIOUS full calendar month (default 5th at 03:00 UTC, after
+      the prior month's billing data has settled). Do not use the 1st - last month is not
+      final yet (data lag + end-of-month tax/credit/RI-SP postings).
+
+Resources:
+
+  ###############################################
+  # PART 0: IAM Identity Center Auto-Discovery
+  ###############################################
+
+  IdcDiscoveryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'finops-idc-discovery-role-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: IdcDiscoveryAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sso:ListInstances
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  IdcDiscoveryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'finops-idc-discovery-${AWS::StackName}'
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt IdcDiscoveryRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import urllib3
+          import traceback
+
+          http = urllib3.PoolManager()
+
+          def handler(event, context):
+              print(json.dumps(event))
+              try:
+                  if event['RequestType'] in ('Create', 'Update'):
+                      result = on_create(event)
+                  else:
+                      result = {'IdcInstanceArn': 'deleted'}
+                  send_response(event, context, 'SUCCESS', result)
+              except Exception as e:
+                  print(f"Error: {e}")
+                  traceback.print_exc()
+                  send_response(event, context, 'FAILED', {'Error': str(e)})
+
+          def on_create(event):
+              sso = boto3.client('sso-admin')
+              response = sso.list_instances()
+              instances = response.get('Instances', [])
+              if not instances:
+                  raise Exception("No IAM Identity Center instance found in this account/organization.")
+              instance = instances[0]
+              idc_instance_arn = instance['InstanceArn']
+              print(f"Discovered IDC Instance ARN: {idc_instance_arn}")
+              return {'IdcInstanceArn': idc_instance_arn}
+
+          def send_response(event, context, status, data):
+              body = json.dumps({
+                  'Status': status,
+                  'Reason': f"See logs: {context.log_stream_name}"[:200],
+                  'PhysicalResourceId': 'idc-discovery',
+                  'StackId': event['StackId'],
+                  'RequestId': event['RequestId'],
+                  'LogicalResourceId': event['LogicalResourceId'],
+                  'Data': data or {}
+              })
+              http.request('PUT', event['ResponseURL'],
+                           body=body.encode('utf-8'),
+                           headers={'Content-Type': 'application/json'})
+
+  IdcDiscovery:
+    Type: Custom::IdcDiscovery
+    Properties:
+      ServiceToken: !GetAtt IdcDiscoveryFunction.Arn
+
+  ###############################################
+  # PART 1: Agent Space + COST-ONLY monitor role
+  ###############################################
+
+  # *** THE KEY DIFFERENCE vs the ops deployment ***
+  # This role is READ-ONLY on billing/cost APIs. It attaches NO AWS managed
+  # operational policy (no AIDevOpsAgentAccessPolicy). It has no access to
+  # EC2/S3/RDS/EKS resources, no log access, and no write anywhere. This is the
+  # answer to the "permissions too wide" objection - hand this policy to the
+  # security team for review.
+  DevOpsAgentSpaceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'FinOpsCostAgentRole-AgentSpace-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: aidevops.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:aws:aidevops:${AWS::Region}:${AWS::AccountId}:agentspace/*'
+      Policies:
+        - PolicyName: CostReadOnlyAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Cost Explorer + Cost Anomaly Detection (read verbs only).
+              # ce:Get*/List*/Describe* are all read actions; writes are
+              # Create*/Update*/Delete* and are intentionally NOT granted.
+              - Sid: CostExplorerRead
+                Effect: Allow
+                Action:
+                  - ce:Get*
+                  - ce:List*
+                  - ce:Describe*
+                Resource: '*'
+              - Sid: CostAndUsageReportRead
+                Effect: Allow
+                Action:
+                  - cur:DescribeReportDefinitions
+                Resource: '*'
+              - Sid: BudgetsRead
+                Effect: Allow
+                Action:
+                  - budgets:ViewBudget
+                  - budgets:Describe*
+                Resource: '*'
+              - Sid: CostOptimizationHubRead
+                Effect: Allow
+                Action:
+                  - cost-optimization-hub:Get*
+                  - cost-optimization-hub:List*
+                Resource: '*'
+              - Sid: SavingsPlansRead
+                Effect: Allow
+                Action:
+                  - savingsplans:Describe*
+                  - savingsplans:List*
+                Resource: '*'
+              # Billing metrics (AWS/Billing EstimatedCharges live in us-east-1).
+              - Sid: BillingMetricsRead
+                Effect: Allow
+                Action:
+                  - cloudwatch:GetMetricData
+                  - cloudwatch:GetMetricStatistics
+                  - cloudwatch:ListMetrics
+                Resource: '*'
+              # Read-only Organizations: map linked-account IDs -> names only.
+              - Sid: OrgAccountNameMapping
+                Effect: Allow
+                Action:
+                  - organizations:ListAccounts
+                  - organizations:DescribeOrganization
+                  - organizations:ListTagsForResource
+                Resource: '*'
+
+  # Operator app role (web app via IAM + IDC) so the admin can open an
+  # investigation to see the full linked-account breakdown behind an email.
+  DevOpsOperatorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'FinOpsCostAgentRole-WebappAdmin-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: aidevops.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:aws:aidevops:${AWS::Region}:${AWS::AccountId}:agentspace/*'
+          - Sid: TrustedIdentityPropagation
+            Effect: Allow
+            Principal:
+              Service: aidevops.amazonaws.com
+            Action: sts:SetContext
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              'Null':
+                sts:RequestContextProviders: 'false'
+              ForAllValues:ArnEquals:
+                sts:RequestContextProviders: 'arn:aws:iam::aws:contextProvider/IdentityCenter'
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:aws:aidevops:${AWS::Region}:${AWS::AccountId}:agentspace/*'
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AIDevOpsOperatorAppAccessPolicy
+      Policies:
+        - PolicyName: IDCOperatorActions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AllowDevOpsAgentIDCUserAccess
+                Effect: Allow
+                Action:
+                  - identitystore:DescribeUser
+                Resource:
+                  - !Sub 'arn:aws:identitystore::${AWS::AccountId}:identitystore/*'
+                  - 'arn:aws:identitystore:::user/*'
+
+  AgentSpace:
+    Type: AWS::DevOpsAgent::AgentSpace
+    DependsOn:
+      - DevOpsAgentSpaceRole
+      - DevOpsOperatorRole
+      - IdcDiscovery
+    Properties:
+      Name: !Ref AgentSpaceName
+      Description: !Ref AgentSpaceDescription
+      # NOTE (English default): the working ops template exposes no language
+      # property on this resource. Set "Agent response language = English" once,
+      # post-deploy, in Agent Space settings (console) or via the devops-agent
+      # update API. See the post-deploy step in the deploy guide.
+      OperatorApp:
+        Iam:
+          OperatorAppRoleArn: !GetAtt DevOpsOperatorRole.Arn
+        Idc:
+          IdcInstanceArn: !GetAtt IdcDiscovery.IdcInstanceArn
+          OperatorAppRoleArn: !GetAtt DevOpsOperatorRole.Arn
+
+  MonitorAssociation:
+    Type: AWS::DevOpsAgent::Association
+    Properties:
+      AgentSpaceId: !GetAtt AgentSpace.AgentSpaceId
+      ServiceId: aws
+      Configuration:
+        Aws:
+          AssumableRoleArn: !GetAtt DevOpsAgentSpaceRole.Arn
+          AccountId: !Ref AWS::AccountId
+          AccountType: monitor
+
+  ###############################################
+  # PART 2: Webhook Setup (Custom Resource)
+  ###############################################
+
+  DevOpsWebhookSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'finops-costagent/webhook-${AWS::StackName}'
+      Description: DevOps Agent Webhook URL and HMAC secret (auto-populated during deployment)
+      SecretString: '{"webhookUrl":"pending","webhookSecret":"pending"}'
+
+  WebhookSetupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'finops-webhook-setup-role-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DevOpsAgentAndSecretsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DevOpsAgentAccess
+                Effect: Allow
+                Action:
+                  - aidevops:RegisterService
+                  - aidevops:DeregisterService
+                  - aidevops:AssociateService
+                  - aidevops:DisassociateService
+                  - aidevops:ListAssociations
+                  - aidevops:ListWebhooks
+                  - aidevops:ListServices
+                Resource: '*'
+              - Sid: SecretsManagerAccess
+                Effect: Allow
+                Action:
+                  - secretsmanager:PutSecretValue
+                Resource: !Ref DevOpsWebhookSecret
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  WebhookSetupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'finops-webhook-setup-${AWS::StackName}'
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt WebhookSetupRole.Arn
+      Timeout: 120
+      MemorySize: 128
+      Environment:
+        Variables:
+          SECRET_ARN: !Ref DevOpsWebhookSecret
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import urllib3
+          import traceback
+
+          http = urllib3.PoolManager()
+
+          def handler(event, context):
+              print(json.dumps(event))
+              try:
+                  if event['RequestType'] in ('Create', 'Update'):
+                      result = on_create(event)
+                  elif event['RequestType'] == 'Delete':
+                      result = on_delete(event)
+                  else:
+                      result = {}
+                  send_response(event, context, 'SUCCESS', result)
+              except Exception as e:
+                  print(f"Error: {e}")
+                  traceback.print_exc()
+                  send_response(event, context, 'FAILED', {'Error': str(e)})
+
+          def on_create(event):
+              props = event['ResourceProperties']
+              agent_space_id = props['AgentSpaceId']
+              secret_arn = props['SecretArn']
+
+              devops = boto3.client('devops-agent')
+              secrets = boto3.client('secretsmanager')
+
+              print("Step 1: Registering EventChannel service...")
+              service_id = None
+              try:
+                  reg_response = devops.register_service(
+                      service='eventChannel',
+                      serviceDetails={'eventChannel': {'type': 'webhook'}}
+                  )
+                  service_id = reg_response['serviceId']
+                  print(f"Registered new service ID: {service_id}")
+              except devops.exceptions.ValidationException as e:
+                  if 'already registered' in str(e):
+                      print("EventChannel already registered. Finding existing service ID...")
+                      services = devops.list_services()
+                      for svc in services.get('services', []):
+                          if svc.get('serviceType') == 'eventChannel':
+                              service_id = svc['serviceId']
+                              print(f"Found existing service ID: {service_id}")
+                              break
+                      if not service_id:
+                          raise Exception("EventChannel registered but could not find serviceId")
+                  else:
+                      raise
+
+              print("Step 2: Associating EventChannel with Agent Space...")
+              assoc_response = devops.associate_service(
+                  agentSpaceId=agent_space_id,
+                  serviceId=service_id,
+                  configuration={'eventChannel': {}}
+              )
+
+              webhook_data = assoc_response.get('webhook', {})
+              webhook_url = webhook_data.get('webhookUrl', '')
+              webhook_secret = webhook_data.get('webhookSecret', '')
+              webhook_id = webhook_data.get('webhookId', '')
+              webhook_type = webhook_data.get('webhookType', 'hmac')
+              association_id = assoc_response.get('association', {}).get('associationId', '')
+
+              print(f"Webhook URL: {webhook_url}")
+              print(f"Webhook ID: {webhook_id}")
+              # Note: webhookSecret is intentionally NOT logged
+
+              if not webhook_url or not webhook_secret:
+                  raise Exception(
+                      f"Webhook credentials not returned. Response keys: {list(assoc_response.keys())}."
+                  )
+
+              print("Step 3: Storing webhook credentials in Secrets Manager...")
+              secrets.put_secret_value(
+                  SecretId=secret_arn,
+                  SecretString=json.dumps({
+                      'webhookUrl': webhook_url,
+                      'webhookSecret': webhook_secret,
+                      'webhookId': webhook_id,
+                      'webhookType': webhook_type,
+                      'serviceId': service_id,
+                      'associationId': association_id
+                  })
+              )
+              print("Webhook credentials stored successfully!")
+
+              return {
+                  'ServiceId': service_id,
+                  'AssociationId': association_id,
+                  'WebhookId': webhook_id
+              }
+
+          def on_delete(event):
+              props = event['ResourceProperties']
+              agent_space_id = props['AgentSpaceId']
+              devops = boto3.client('devops-agent')
+              try:
+                  associations = devops.list_associations(agentSpaceId=agent_space_id)
+                  for assoc in associations.get('associations', []):
+                      config = assoc.get('configuration', {})
+                      if 'eventChannel' in config:
+                          service_id = assoc['serviceId']
+                          print(f"Removing eventChannel service {service_id}...")
+                          try:
+                              devops.disassociate_service(agentSpaceId=agent_space_id, serviceId=service_id)
+                          except Exception as e:
+                              print(f"Disassociate warning: {e}")
+                          try:
+                              devops.deregister_service(serviceId=service_id)
+                          except Exception as e:
+                              print(f"Deregister warning: {e}")
+              except Exception as e:
+                  print(f"Cleanup warning (non-fatal): {e}")
+              return {}
+
+          def send_response(event, context, status, data):
+              response_data = {}
+              for k, v in (data or {}).items():
+                  if k != 'Error':
+                      response_data[k] = str(v)[:200]
+                  else:
+                      response_data[k] = str(v)[:500]
+              physical_id = data.get('ServiceId', 'webhook-setup')
+              body = json.dumps({
+                  'Status': status,
+                  'Reason': f"See logs: {context.log_stream_name}"[:200],
+                  'PhysicalResourceId': physical_id,
+                  'StackId': event['StackId'],
+                  'RequestId': event['RequestId'],
+                  'LogicalResourceId': event['LogicalResourceId'],
+                  'Data': response_data
+              })
+              http.request('PUT', event['ResponseURL'],
+                           body=body.encode('utf-8'),
+                           headers={'Content-Type': 'application/json'})
+
+  WebhookSetup:
+    Type: Custom::DevOpsWebhookSetup
+    DependsOn:
+      - MonitorAssociation
+    Properties:
+      ServiceToken: !GetAtt WebhookSetupFunction.Arn
+      AgentSpaceId: !GetAtt AgentSpace.AgentSpaceId
+      SecretArn: !Ref DevOpsWebhookSecret
+
+  ###############################################
+  # PART 3: Cost triggers (anomaly + schedule)
+  ###############################################
+
+  ExecutorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'finops-webhook-executor-role-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AWSSecretsManagerClientReadOnlyAccess
+      Policies:
+        - PolicyName: LambdaBasicExecution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: logs:CreateLogGroup
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/finops-webhook-executor-${AWS::StackName}:*'
+
+  WebhookExecutorFunction:
+    Type: AWS::Lambda::Function
+    DependsOn:
+      - WebhookSetup
+    Properties:
+      FunctionName: !Sub 'finops-webhook-executor-${AWS::StackName}'
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt ExecutorRole.Arn
+      Timeout: 10
+      MemorySize: 128
+      Architectures:
+        - x86_64
+      Environment:
+        Variables:
+          SECRET_ARN: !Ref DevOpsWebhookSecret
+          ANOMALY_MIN_IMPACT: !Ref AnomalyMinImpactUsd
+          ANOMALY_MIN_IMPACT_PCT: !Ref AnomalyMinImpactPct
+          DAILY_MATERIALITY_USD: !Ref DailyMaterialityUsd
+          DAILY_MATERIALITY_PCT: !Ref DailyMaterialityPct
+      Code:
+        ZipFile: |
+          // FinOps Cost Agent - Webhook Executor
+          // Triggers: Cost Anomaly Detection ("Anomaly Detected") + scheduled reviews.
+          // Sends an HMAC-SHA256 signed POST to the DevOps Agent webhook to start a
+          // read-only COST investigation. Always asks for an English response.
+          const crypto = require('crypto');
+          const { SecretsManagerClient, GetSecretValueCommand } = require('@aws-sdk/client-secrets-manager');
+
+          exports.handler = async (event) => {
+            console.log("FinOps executor invoked");
+            console.log("Event:", JSON.stringify(event));
+
+            const secretArn = process.env.SECRET_ARN;
+            if (!secretArn) throw new Error("SECRET_ARN not set");
+
+            const sm = new SecretsManagerClient();
+            const s = await sm.send(new GetSecretValueCommand({ SecretId: secretArn }));
+            const { webhookUrl, webhookSecret } = JSON.parse(s.SecretString);
+            if (!webhookUrl || !webhookSecret || webhookUrl === 'pending') {
+              throw new Error("Webhook credentials not yet configured.");
+            }
+
+            const minImpact = parseFloat(process.env.ANOMALY_MIN_IMPACT || '0');
+            const minImpactPct = parseFloat(process.env.ANOMALY_MIN_IMPACT_PCT || '0');
+
+            let payload;
+            if (event.finops_review) {
+              payload = buildScheduledReviewPayload(event.finops_review);
+            } else if (event.source === 'aws.ce' && event['detail-type'] === 'Anomaly Detected') {
+              const imp = (event.detail || {}).impact || {};
+              const totalImpact = parseFloat(imp.totalImpact || '0');
+              const totalImpactPct = parseFloat(imp.totalImpactPercentage || '0');
+              const dollarHit = totalImpact >= minImpact;
+              const pctHit = minImpactPct > 0 && totalImpactPct >= minImpactPct;
+              if (!dollarHit && !pctHit) {
+                console.log(`Anomaly $${totalImpact} / ${totalImpactPct}% below thresholds ($${minImpact} / ${minImpactPct}%); skipping (no investigation, no email).`);
+                return { statusCode: 200, body: 'Skipped - below anomaly thresholds' };
+              }
+              payload = buildAnomalyPayload(event);
+            } else {
+              payload = buildGenericPayload(event);
+            }
+
+            const payloadJson = JSON.stringify(payload);
+            const timestamp = new Date().toISOString();
+            const hmac = crypto.createHmac('sha256', webhookSecret);
+            hmac.update(`${timestamp}:${payloadJson}`, 'utf8');
+            const signature = hmac.digest('base64');
+
+            const response = await fetch(webhookUrl, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-amzn-event-signature': signature,
+                'x-amzn-event-timestamp': timestamp
+              },
+              body: payloadJson
+            });
+            const body = await response.text();
+            console.log('Response:', response.status, body);
+            if (!response.ok) throw new Error(`Webhook failed ${response.status}: ${body}`);
+            return { statusCode: 200, body: 'Cost investigation triggered' };
+          };
+
+          // Cost Anomaly Detection event - root causes (incl. linked account) are in the body.
+          function buildAnomalyPayload(event) {
+            const d = event.detail || {};
+            const impact = d.impact || {};
+            const rcs = d.rootCauses || [];
+            const rcLines = rcs.map(rc =>
+              `- Account ${rc.linkedAccountName || rc.linkedAccount || '?'} (${rc.linkedAccount || '?'}) | `
+              + `${rc.service || '?'} | ${rc.usageType || '?'} | ${rc.region || '?'} | `
+              + `contribution $${(rc.impact && rc.impact.contribution) || '?'}`
+            ).join('\n');
+
+            const desc =
+              `AWS Cost Anomaly Detection flagged an anomaly on monitor "${d.monitorName || '?'}".\n\n`
+              + `Actual spend: $${impact.totalActualSpend} | Expected: $${impact.totalExpectedSpend} | `
+              + `Impact: $${impact.totalImpact} (${impact.totalImpactPercentage}%)\n`
+              + `Window: ${d.anomalyStartDate || '?'} to ${d.anomalyEndDate || '?'}\n\n`
+              + `Root causes by linked account:\n${rcLines || '(none provided)'}\n\n`
+              + `Analyze this cost anomaly: confirm the driver, classify it as real usage vs. `
+              + `credit/refund/RI-SP amortization/tax/discount (RECORD_TYPE), state whether it is `
+              + `one-time or recurring, and recommend an action. Include a per-linked-account breakdown. `
+              + `Respond in English. Details: ${d.anomalyDetailsLink || ''}`;
+
+            return {
+              eventType: 'incident',
+              incidentId: `costanomaly-${d.anomalyId || Math.floor(Date.now() / 1000)}`,
+              action: 'created',
+              priority: 'HIGH',
+              title: `Cost anomaly: $${impact.totalImpact} impact (${impact.totalImpactPercentage}%)`,
+              description: desc,
+              service: 'AWS Billing',
+              timestamp: new Date().toISOString(),
+              data: { metadata: {
+                event_source: 'cost_anomaly_detection',
+                anomaly_id: d.anomalyId,
+                monitor: d.monitorName,
+                total_impact: impact.totalImpact,
+                root_causes: rcs
+              } }
+            };
+          }
+
+          // Scheduled cost review - synthetic request that runs the FinOps skill.
+          function buildScheduledReviewPayload(kind) {
+            const windows = {
+              daily: 'yesterday vs the prior day',
+              weekly: 'the last 7 days vs the previous 7 days',
+              monthly: 'the previous full calendar month vs the calendar month before it'
+            };
+            const win = windows[kind] || 'the recent period';
+            const minUsd = parseFloat(process.env.DAILY_MATERIALITY_USD || '100');
+            const minPct = parseFloat(process.env.DAILY_MATERIALITY_PCT || '10');
+
+            // Verdict line controls whether the notification Lambda sends an email.
+            let verdictRule;
+            if (kind === 'daily') {
+              verdictRule =
+                `The FIRST line of your summary MUST be a verdict line.\n`
+                + `Write exactly "FINOPS_VERDICT: QUIET" if NO linked account's net change for the day `
+                + `is >= $${minUsd} or >= ${minPct}%, AND there is no active anomaly, no budget breach, and no `
+                + `commitment expiring within 14 days. Otherwise write exactly "FINOPS_VERDICT: NOTABLE".\n`
+                + `QUIET suppresses the email; NOTABLE sends it. The daily check still runs every day either way.`;
+            } else {
+              verdictRule =
+                `The FIRST line of your summary MUST be exactly "FINOPS_VERDICT: NOTABLE" `
+                + `(the scheduled ${kind} digest is always delivered).`;
+            }
+
+            const desc =
+              `Scheduled FinOps cost review (${kind}). Analyze ${win} across ALL linked accounts in this organization.\n\n`
+              + `1. GetCostAndUsage grouped by SERVICE, then LINKED_ACCOUNT, then USAGE_TYPE, and by RECORD_TYPE.\n`
+              + `2. Identify top movers up and down with dollar and percent change, per linked account.\n`
+              + `3. Classify each mover: real usage change vs. credit/refund/RI-SP amortization/tax/discount (RECORD_TYPE).\n`
+              + `4. Note one-time vs. recurring; flag anything unusual.\n`
+              + `5. Report RI/Savings Plans coverage gaps and expiring commitments; surface Cost Optimization Hub recommendations.\n`
+              + `6. Include a per-linked-account breakdown table (account ID + name).\n\n`
+              + `${verdictRule}\n\n`
+              + `Respond in English. This is a READ-ONLY cost review - do not propose changes to resources.`;
+
+            return {
+              eventType: 'incident',
+              incidentId: `finops-review-${kind}-${Math.floor(Date.now() / 1000)}`,
+              action: 'created',
+              priority: 'MEDIUM',
+              title: `Scheduled FinOps cost review (${kind})`,
+              description: desc,
+              service: 'AWS Billing',
+              timestamp: new Date().toISOString(),
+              data: { metadata: { event_source: 'scheduled_finops_review', review_type: kind } }
+            };
+          }
+
+          function buildGenericPayload(event) {
+            return {
+              eventType: 'incident',
+              incidentId: `cost-event-${Math.floor(Date.now() / 1000)}`,
+              action: 'created',
+              priority: 'LOW',
+              title: event['detail-type'] || 'Cost event',
+              description: `Unrecognized event routed to the FinOps cost agent. Respond in English.\n\n`
+                + `${JSON.stringify(event).substring(0, 1500)}`,
+              service: 'AWS Billing',
+              timestamp: new Date().toISOString(),
+              data: { metadata: { event_source: 'generic' } }
+            };
+          }
+
+  # EventBridge rule: Cost Anomaly Detection "Anomaly Detected"
+  # Must be in the CAD home region (events land on that region's default bus).
+  AnomalyTriggerRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'FinOps-CostAnomaly-${AWS::StackName}'
+      Description: Triggers a cost investigation when AWS Cost Anomaly Detection flags an anomaly
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.ce
+        detail-type:
+          - Anomaly Detected
+      Targets:
+        - Id: FinOpsExecutor
+          Arn: !GetAtt WebhookExecutorFunction.Arn
+
+  AnomalyInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WebhookExecutorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt AnomalyTriggerRule.Arn
+
+  DailyReviewRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'FinOps-DailyReview-${AWS::StackName}'
+      Description: Daily cost check across all linked accounts (emails only on a NOTABLE verdict)
+      ScheduleExpression: !Ref DailyReviewSchedule
+      State: ENABLED
+      Targets:
+        - Id: FinOpsExecutor
+          Arn: !GetAtt WebhookExecutorFunction.Arn
+          Input: '{"finops_review":"daily"}'
+
+  DailyReviewPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WebhookExecutorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DailyReviewRule.Arn
+
+  WeeklyReviewRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'FinOps-WeeklyReview-${AWS::StackName}'
+      Description: Weekly deep cost review (WoW attribution, coverage, forecast)
+      ScheduleExpression: !Ref WeeklyReviewSchedule
+      State: ENABLED
+      Targets:
+        - Id: FinOpsExecutor
+          Arn: !GetAtt WebhookExecutorFunction.Arn
+          Input: '{"finops_review":"weekly"}'
+
+  WeeklyReviewPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WebhookExecutorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt WeeklyReviewRule.Arn
+
+  MonthlyReviewRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'FinOps-MonthlyReview-${AWS::StackName}'
+      Description: Monthly cost review (MoM + budget variance)
+      ScheduleExpression: !Ref MonthlyReviewSchedule
+      State: ENABLED
+      Targets:
+        - Id: FinOpsExecutor
+          Arn: !GetAtt WebhookExecutorFunction.Arn
+          Input: '{"finops_review":"monthly"}'
+
+  MonthlyReviewPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WebhookExecutorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt MonthlyReviewRule.Arn
+
+  ###############################################
+  # PART 4: Findings -> single SNS email
+  ###############################################
+
+  FindingsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'finops-cost-agent-findings-${AWS::StackName}'
+      DisplayName: FinOps Cost Agent
+
+  FindingsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref FindingsTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  NotificationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'finops-notify-role-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DevOpsAgentReadSnsAndLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DevOpsAgentRead
+                Effect: Allow
+                Action:
+                  - aidevops:ListJournalRecords
+                  - aidevops:GetAgentSpace
+                Resource: !Sub 'arn:aws:aidevops:${AWS::Region}:${AWS::AccountId}:agentspace/*'
+              - Sid: PublishFindings
+                Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref FindingsTopic
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  NotificationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'finops-notify-${AWS::StackName}'
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt NotificationRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      Architectures:
+        - x86_64
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref FindingsTopic
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import re
+          import logging
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          SNS_TOPIC_ARN = os.environ.get('SNS_TOPIC_ARN', '')
+          devops_agent = boto3.client('devops-agent')
+          sns = boto3.client('sns')
+          CONSOLE_URL_TPL = "https://{region}.console.aws.amazon.com/devopsagent/home?region={region}#/spaces"
+
+
+          def get_investigation_summary(agent_space_id, execution_id):
+              try:
+                  response = devops_agent.list_journal_records(
+                      agentSpaceId=agent_space_id,
+                      executionId=execution_id,
+                      recordType='investigation_summary_md',
+                      order='DESC',
+                      limit=1
+                  )
+                  records = response.get('records', [])
+                  if records:
+                      return records[0].get('content', '')
+                  return None
+              except Exception as e:
+                  logger.error(f"Failed to fetch journal records: {e}")
+                  return None
+
+
+          def md_to_plain(text):
+              text = re.sub(r'^#{1,3}\s+', '', text, flags=re.MULTILINE)
+              text = re.sub(r'\*\*([^*]+)\*\*', r'\1', text)
+              text = re.sub(r'\*([^*]+)\*', r'\1', text)
+              text = re.sub(r'\n{3,}', '\n\n', text)
+              return text.strip()
+
+
+          def lambda_handler(event, context):
+              logger.info(json.dumps(event))
+              if event.get('detail-type') != 'Investigation Completed':
+                  return {'statusCode': 200, 'body': 'Ignored'}
+
+              detail = event.get('detail', {})
+              metadata = detail.get('metadata', {})
+              agent_space_id = metadata.get('agent_space_id', '')
+              execution_id = metadata.get('execution_id', '')
+              priority = detail.get('data', {}).get('priority', 'UNKNOWN')
+              region = os.environ.get('AWS_REGION', 'us-east-1')
+
+              if not agent_space_id or not execution_id:
+                  return {'statusCode': 200, 'body': 'Missing IDs'}
+
+              summary_md = get_investigation_summary(agent_space_id, execution_id)
+              if not summary_md:
+                  summary_md = "Could not retrieve findings via API. Open the console for detail."
+
+              # Verdict gate: the agent marks a QUIET day (daily check, nothing material).
+              # Fail OPEN - if no verdict line is present, treat as NOTABLE and send.
+              stripped = summary_md.strip()
+              first_line = stripped.splitlines()[0] if stripped else ''
+              vmatch = re.match(r'FINOPS_VERDICT:\s*(\w+)', first_line.strip(), re.IGNORECASE)
+              verdict = vmatch.group(1).upper() if vmatch else 'NOTABLE'
+              if verdict == 'QUIET':
+                  logger.info("Verdict QUIET - nothing material today; suppressing email.")
+                  return {'statusCode': 200, 'body': 'Suppressed (quiet)'}
+
+              # Remove the verdict line from the emailed body.
+              body_md = re.sub(r'^\s*FINOPS_VERDICT:.*\n?', '', summary_md, count=1, flags=re.IGNORECASE)
+
+              link = f"{CONSOLE_URL_TPL.format(region=region)}/{agent_space_id}/investigations/{execution_id}"
+              subject = f"FinOps Cost Agent: findings [{priority}]"[:100]
+              message = (
+                  f"{md_to_plain(body_md)}\n\n"
+                  f"Per-linked-account breakdown and full evidence: {link}"
+              )
+              # SNS message hard limit is 256 KB.
+              sns.publish(TopicArn=SNS_TOPIC_ARN, Subject=subject, Message=message[:262000])
+              return {'statusCode': 200, 'body': 'Sent'}
+
+  InvestigationCompletedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'FinOps-InvestigationCompleted-${AWS::StackName}'
+      Description: Emails the cost findings when the agent completes an investigation
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.aidevops
+        detail-type:
+          - Investigation Completed
+      Targets:
+        - Id: FinOpsNotify
+          Arn: !GetAtt NotificationFunction.Arn
+
+  NotificationInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotificationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt InvestigationCompletedRule.Arn
+
+Outputs:
+  AgentSpaceId:
+    Description: DevOps Agent Space ID
+    Value: !GetAtt AgentSpace.AgentSpaceId
+  OperatorWebAppUrl:
+    Description: Console URL - admin logs in here to view full investigations
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/devopsagent/home?region=${AWS::Region}#/spaces/${AgentSpace.AgentSpaceId}'
+  MonitorRoleArn:
+    Description: The COST-READ-ONLY role the agent assumes (hand this to the security team)
+    Value: !GetAtt DevOpsAgentSpaceRole.Arn
+  FindingsTopicArn:
+    Description: SNS topic for cost findings (confirm the email subscription)
+    Value: !Ref FindingsTopic
+  WebhookId:
+    Description: Webhook ID (credentials in Secrets Manager)
+    Value: !GetAtt WebhookSetup.WebhookId
+  SecretArn:
+    Description: Secrets Manager secret ARN (webhook URL + HMAC secret)
+    Value: !Ref DevOpsWebhookSecret
+  AnomalyRuleArn:
+    Description: EventBridge rule ARN for Cost Anomaly Detection events
+    Value: !GetAtt AnomalyTriggerRule.Arn
